@@ -5,6 +5,7 @@ import shutil
 import sqlite3
 import webbrowser
 import json
+import math
 import urllib.request
 import urllib.error
 import threading
@@ -43,6 +44,44 @@ def safe_filename(text):
 
 def money(value):
     return f"${float(value):,.2f}"
+
+
+def parse_whole_number(value, field_name, default=None):
+    """Turn typed text into a whole number, with a plain-English error message."""
+    text = str(value if value is not None else "").strip().replace(",", "")
+    if not text:
+        if default is not None:
+            return default
+        raise ValueError(f"Please enter a number for {field_name}.")
+    try:
+        return int(text)
+    except ValueError:
+        try:
+            float(text)
+        except ValueError:
+            raise ValueError(f"Please enter a number for {field_name}.") from None
+        raise ValueError(
+            f"Please enter a whole number for {field_name} (no decimals)."
+        ) from None
+
+
+def parse_amount(value, field_name, default=None):
+    """Turn typed text such as "12.50", "$1,200" or "10%" into a number."""
+    text = str(value if value is not None else "").strip()
+    text = text.replace("$", "").replace(",", "").replace("%", "").strip()
+    if not text:
+        if default is not None:
+            return default
+        raise ValueError(f"Please enter an amount for {field_name}.")
+    try:
+        number = float(text)
+    except ValueError:
+        raise ValueError(
+            f"Please enter a valid amount for {field_name} (for example, 12.50)."
+        ) from None
+    if not math.isfinite(number):
+        raise ValueError(f"Please enter a valid amount for {field_name}.")
+    return number
 
 
 class InventoryDB:
@@ -406,14 +445,11 @@ class InventoryDB:
     def add_item(self, name, sku, box_price, unit_price, units_per_box, weight):
         name = name.strip()
         if not name: raise ValueError("Item name is required.")
-        try:
-            box_price_value = float(box_price or 0)
-            unit_price_value = float(unit_price or 0)
-            units_value = int(units_per_box or 1)
-        except ValueError:
-            raise ValueError("Prices and units per box must be valid numbers.")
-        if box_price_value < 0 or unit_price_value < 0: raise ValueError("Prices must be >= 0.")
-        if units_value < 1: raise ValueError("Units per box must be at least 1.")
+        box_price_value = parse_amount(box_price, "Box Price", 0.0)
+        unit_price_value = parse_amount(unit_price, "Unit Price", 0.0)
+        units_value = parse_whole_number(units_per_box, "Units/Box", 1)
+        if box_price_value < 0 or unit_price_value < 0: raise ValueError("Prices cannot be negative.")
+        if units_value < 1: raise ValueError("Units/Box must be at least 1.")
         self.conn.execute("""
             INSERT INTO items (name,sku,price,unit_price,units_per_box,weight,qty,reorder_level,restock_total,updated_at)
             VALUES (?,?,?,?,?,?,0,0,0,?);
@@ -423,11 +459,11 @@ class InventoryDB:
     def update_item(self, item_id, name, sku, box_price, unit_price, units_per_box, weight, convert_existing=False):
         name=name.strip()
         if not name: raise ValueError("Item name is required.")
-        try:
-            box_value=float(box_price or 0); unit_value=float(unit_price or 0); upb=int(units_per_box or 1)
-        except ValueError: raise ValueError("Prices and units per box must be valid numbers.")
-        if box_value < 0 or unit_value < 0: raise ValueError("Prices must be >= 0.")
-        if upb < 1: raise ValueError("Units per box must be at least 1.")
+        box_value = parse_amount(box_price, "Box Price", 0.0)
+        unit_value = parse_amount(unit_price, "Unit Price", 0.0)
+        upb = parse_whole_number(units_per_box, "Units Per Box", 1)
+        if box_value < 0 or unit_value < 0: raise ValueError("Prices cannot be negative.")
+        if upb < 1: raise ValueError("Units Per Box must be at least 1.")
         cur=self.conn.cursor(); cur.execute("SELECT qty, units_per_box FROM items WHERE id=?",(item_id,)); row=cur.fetchone()
         if not row: raise ValueError("Item not found.")
         cur.execute("SELECT id FROM items WHERE name=? COLLATE NOCASE AND id<>?",(name,item_id))
@@ -657,9 +693,9 @@ class InventoryDB:
 
     def set_customer_special_price(self, customer_id, item_id, sale_type, special_price):
         if sale_type not in {"box","unit"}: raise ValueError("Price type must be box or unit.")
-        try: value=float(special_price)
-        except (TypeError,ValueError): raise ValueError("Special price must be a valid number.")
-        if value < 0: raise ValueError("Special price must be >= 0.")
+        field_name = "Special Box Price" if sale_type == "box" else "Special Unit Price"
+        value = parse_amount(special_price, field_name)
+        if value < 0: raise ValueError(f"{field_name} cannot be negative.")
         cur=self.conn.cursor(); cur.execute("SELECT id FROM customers WHERE id=?",(customer_id,))
         if not cur.fetchone(): raise ValueError("Customer not found.")
         cur.execute("SELECT id FROM items WHERE id=?",(item_id,))
@@ -691,11 +727,8 @@ class InventoryDB:
         reason = reason.strip()
         if not reason:
             raise ValueError("Surcharge reason is required.")
-        try:
-            box_value = float(box_surcharge or 0)
-            unit_value = float(unit_surcharge or 0)
-        except ValueError:
-            raise ValueError("Surcharge amounts must be valid numbers.")
+        box_value = parse_amount(box_surcharge, "Box surcharge", 0.0)
+        unit_value = parse_amount(unit_surcharge, "Unit surcharge", 0.0)
         if box_value < 0 or unit_value < 0:
             raise ValueError("Surcharges cannot be negative.")
         if box_value == 0 and unit_value == 0:
@@ -1661,7 +1694,7 @@ class InventoryDB:
             raise
 
     def record_invoice(self, ref_number, item_id, unit_qty, note=""):
-        if unit_qty <= 0: raise ValueError("Quantity must be > 0.")
+        if unit_qty <= 0: raise ValueError("Quantity must be greater than zero.")
         ref_number=ref_number.strip()
         if not ref_number: raise ValueError("Invoice number is required.")
         cur=self.conn.cursor(); cur.execute("SELECT qty FROM items WHERE id=?",(item_id,)); row=cur.fetchone()
@@ -2508,7 +2541,7 @@ class App(tk.Tk):
         ttk.Label(frame,text=f"Current inventory: {qty} unit(s) = {qty//upb} box(es) + {qty%upb} loose",foreground="#666").grid(row=6,column=0,columnspan=2,sticky="w",pady=6)
         def save():
             try:
-                new_upb=int(vars_[4].get() or 1); convert=False
+                new_upb=parse_whole_number(vars_[4].get(), "Units Per Box", 1); convert=False
                 if upb==1 and new_upb>1 and qty>0:
                     convert=messagebox.askyesno("Convert Existing Stock", f"Current stock is {qty}. Does that represent {qty} BOXES?\n\nYes: convert to {qty*new_upb} units.\nNo: keep {qty} units.", parent=dialog)
                 self.db.update_item(item_id,vars_[0].get(),vars_[1].get(),vars_[2].get(),vars_[3].get(),vars_[4].get(),vars_[5].get(),convert)
@@ -2690,8 +2723,8 @@ class App(tk.Tk):
 
     def on_add_shipment_line(self):
         try:
-            item_name=self.ship_item.get(); item_id=self._selected_item_id(item_name); qty=int(self.ship_qty.get()); typ=self.ship_type.get()
-            if qty<=0: raise ValueError("Quantity must be > 0.")
+            item_name=self.ship_item.get(); item_id=self._selected_item_id(item_name); qty=parse_whole_number(self.ship_qty.get(), "Qty"); typ=self.ship_type.get()
+            if qty<=0: raise ValueError("Qty must be greater than zero.")
             item=self.db.get_item_details(item_id); units=qty*(item[4] if typ=='box' else 1)
             self.shipment_lines.append((item_id,item_name,qty,typ,units)); self.ship_qty.set(""); self.refresh_shipment_lines()
         except Exception as e: messagebox.showerror("Error",str(e))
@@ -3066,7 +3099,7 @@ class App(tk.Tk):
                 row = row_map[selected[0]]
                 source_invoice_id, source_ref, created_at, source_line_id, item_name, qty, sale_type, unit_price, line_total = row
 
-                amount = float(amount_var.get())
+                amount = parse_amount(amount_var.get(), "Additional amount")
                 if amount <= 0:
                     raise ValueError("Additional amount must be greater than zero.")
 
@@ -3114,8 +3147,8 @@ class App(tk.Tk):
 
     def on_add_invoice_line(self):
         try:
-            item_name=self.inv_item.get(); item_id=self._selected_item_id(item_name); qty=int(self.inv_qty.get()); sale_type=self.inv_sale_type.get()
-            if qty<=0: raise ValueError("Quantity must be > 0.")
+            item_name=self.inv_item.get(); item_id=self._selected_item_id(item_name); qty=parse_whole_number(self.inv_qty.get(), "Qty"); sale_type=self.inv_sale_type.get()
+            if qty<=0: raise ValueError("Qty must be greater than zero.")
             customer=self.db.get_customer_by_store_name(self.inv_store_name.get().strip()); customer_id=customer[0] if customer else None
             base_price,surcharge_amount,charged_price,pricing_type,surcharge_reason = self.db.get_invoice_price_details(customer_id,item_id,sale_type)
             item=self.db.get_item_details(item_id); upb=item[4]; unit_qty=qty*(upb if sale_type=='box' else 1)
@@ -3126,8 +3159,9 @@ class App(tk.Tk):
         subtotal=sum(price*qty for _id,_name,qty,_type,_units,_upb,_base,_surcharge,price,_pricing,_reason in self.invoice_lines)
         adjustment_total=sum(float(row[4]) for row in self.invoice_adjustments)
         subtotal += adjustment_total
-        discount_percent=float(self.inv_discount.get() or 0); credit=float(self.inv_credit.get() or 0)
-        if discount_percent<0 or credit<0: raise ValueError("Discount and credit must be >= 0.")
+        discount_percent=parse_amount(self.inv_discount.get(), "Discount %", 0.0)
+        credit=parse_amount(self.inv_credit.get(), "Apply Account Credit", 0.0)
+        if discount_percent<0 or credit<0: raise ValueError("Discount and account credit cannot be negative.")
         discount_amount=subtotal*(discount_percent/100); return subtotal,discount_percent,discount_amount,credit,max(0,subtotal-discount_amount-credit)
 
     def on_combined_invoice_payment(self):
@@ -4093,7 +4127,7 @@ class App(tk.Tk):
         try:
             selected = self.refund_available_tree.selection()
             if not selected: raise ValueError("Select an invoice item first.")
-            line_id = int(selected[0]); qty = int(self.refund_qty_var.get())
+            line_id = int(selected[0]); qty = parse_whole_number(self.refund_qty_var.get(), "Return Qty")
             values = self.refund_available_tree.item(selected[0], "values"); available = int(values[3])
             if qty <= 0 or qty > available: raise ValueError(f"Return quantity must be between 1 and {available}.")
             unit_price = float(str(values[4]).replace("$", "").replace(",", ""))
@@ -4537,7 +4571,7 @@ class App(tk.Tk):
             try:
                 item_name = item_var.get().strip()
                 item_id = self._selected_item_id(item_name)
-                qty = int(qty_var.get())
+                qty = parse_whole_number(qty_var.get(), "Qty")
                 sale_type = sale_type_var.get()
                 if qty <= 0:
                     raise ValueError("Quantity must be greater than zero.")
@@ -4735,10 +4769,12 @@ class App(tk.Tk):
 
     def on_generate_monthly_statement(self):
         try:
-            year = int(self.statement_year.get())
-            month = int(self.statement_month.get())
+            year = parse_whole_number(self.statement_year.get(), "Year")
+            month = parse_whole_number(self.statement_month.get(), "Month")
             if month < 1 or month > 12:
-                raise ValueError("Month must be 1 through 12.")
+                raise ValueError("Please enter a month from 1 to 12.")
+            if year < 1 or year > 9999:
+                raise ValueError("Please enter a valid year, for example 2026.")
             data = self.db.calculate_monthly_statement(year, month)
             path = self.create_printable_monthly_statement(data)
             self.db.save_monthly_statement(data, path)
@@ -4750,7 +4786,9 @@ class App(tk.Tk):
 
     def on_generate_yearly_statement(self):
         try:
-            year = int(self.year_statement_year.get())
+            year = parse_whole_number(self.year_statement_year.get(), "Year")
+            if year < 1 or year > 9999:
+                raise ValueError("Please enter a valid year, for example 2026.")
             # Re-save all monthly statements for this year up to completed/current existing invoice months
             # before building the yearly statement from monthly records.
             for month in range(1, 13):
