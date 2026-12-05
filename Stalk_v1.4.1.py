@@ -674,7 +674,6 @@ class InventoryDB:
         self.conn.commit()
 
     def remove_customer_special_price(self, customer_id, item_id, sale_type):
-        column = "special_price" if sale_type == "box" else "special_unit_price"
         if sale_type == "box":
             self.conn.execute("UPDATE customer_item_prices SET special_price=0, updated_at=? WHERE customer_id=? AND item_id=?",(now_str(),customer_id,item_id))
         else:
@@ -1661,231 +1660,6 @@ class InventoryDB:
             self.conn.rollback()
             raise
 
-    def get_shipment_by_ref(self, ref_number):
-        cur = self.conn.cursor()
-        cur.execute("""
-            SELECT id, ref_number, COALESCE(note,''), created_at, updated_at
-            FROM shipments
-            WHERE ref_number = ?
-            ORDER BY id DESC
-            LIMIT 1;
-        """, (ref_number,))
-        return cur.fetchone()
-
-    def get_shipment_lines(self, shipment_id):
-        cur = self.conn.cursor()
-        cur.execute("""
-            SELECT id, item_id, item_name, entered_qty, received_as,
-                   unit_qty, units_per_box
-            FROM shipment_lines
-            WHERE shipment_id = ?
-            ORDER BY id;
-        """, (shipment_id,))
-        return cur.fetchall()
-
-    def get_legacy_shipment_lines(self, ref_number):
-        cur = self.conn.cursor()
-        cur.execute("""
-            SELECT t.item_id, i.name, SUM(t.qty_change) AS units,
-                   GROUP_CONCAT(COALESCE(t.note,''), ' | ')
-            FROM txns t
-            JOIN items i ON i.id = t.item_id
-            WHERE t.type = 'SHIPMENT' AND t.ref_number = ?
-            GROUP BY t.item_id, i.name
-            HAVING SUM(t.qty_change) <> 0
-            ORDER BY i.name COLLATE NOCASE;
-        """, (ref_number,))
-        return cur.fetchall()
-
-    def update_shipment(self, shipment_id, lines, note=""):
-        if not lines:
-            raise ValueError("A shipment must contain at least one item.")
-
-        cur = self.conn.cursor()
-        cur.execute("""
-            SELECT ref_number
-            FROM shipments
-            WHERE id = ?;
-        """, (shipment_id,))
-        row = cur.fetchone()
-        if not row:
-            raise ValueError("Shipment not found.")
-        ref_number = row[0]
-
-        cur.execute("""
-            SELECT item_id, unit_qty
-            FROM shipment_lines
-            WHERE shipment_id = ?;
-        """, (shipment_id,))
-        old_units = {}
-        for item_id, unit_qty in cur.fetchall():
-            old_units[item_id] = old_units.get(item_id, 0) + int(unit_qty)
-
-        validated = []
-        new_units = {}
-
-        for item_id, item_name, qty, received_as, unit_qty in lines:
-            qty = int(qty)
-            if qty <= 0:
-                raise ValueError(f"Quantity for {item_name} must be greater than zero.")
-            if received_as not in {"box", "unit"}:
-                raise ValueError("Received as must be box or unit.")
-
-            cur.execute(
-                "SELECT qty, units_per_box, restock_total FROM items WHERE id = ?;",
-                (item_id,)
-            )
-            item = cur.fetchone()
-            if not item:
-                raise ValueError(f"Item not found: {item_name}")
-
-            current_qty, units_per_box, restock_total = item
-            calculated_units = qty * (
-                int(units_per_box) if received_as == "box" else 1
-            )
-            new_units[item_id] = new_units.get(item_id, 0) + calculated_units
-            validated.append((
-                item_id, item_name, qty, received_as,
-                calculated_units, int(units_per_box)
-            ))
-
-        # Reducing a historical shipment removes stock that had previously
-        # been added. Do not allow the correction to make current stock negative.
-        all_ids = set(old_units) | set(new_units)
-        for item_id in all_ids:
-            cur.execute("SELECT name, qty FROM items WHERE id = ?;", (item_id,))
-            item_name, current_qty = cur.fetchone()
-            delta = new_units.get(item_id, 0) - old_units.get(item_id, 0)
-            if int(current_qty) + delta < 0:
-                raise ValueError(
-                    f"Cannot reduce shipment enough for {item_name}. "
-                    f"Current stock is {current_qty}; correction would remove {-delta} unit(s)."
-                )
-
-        updated = now_str()
-        try:
-            self.conn.execute("BEGIN")
-
-            for item_id in all_ids:
-                delta = new_units.get(item_id, 0) - old_units.get(item_id, 0)
-                if not delta:
-                    continue
-
-                cur.execute("""
-                    UPDATE items
-                    SET qty = qty + ?,
-                        restock_total = MAX(0, restock_total + ?),
-                        updated_at = ?
-                    WHERE id = ?;
-                """, (delta, delta, updated, item_id))
-
-                cur.execute("""
-                    INSERT INTO txns(
-                        type, ref_number, item_id, qty_change, note, created_at
-                    ) VALUES ('SHIPMENT', ?, ?, ?, ?, ?);
-                """, (
-                    ref_number,
-                    item_id,
-                    delta,
-                    "Shipment correction adjustment",
-                    updated,
-                ))
-
-            cur.execute(
-                "DELETE FROM shipment_lines WHERE shipment_id = ?;",
-                (shipment_id,)
-            )
-            for item_id, item_name, qty, received_as, unit_qty, units_per_box in validated:
-                cur.execute("""
-                    INSERT INTO shipment_lines(
-                        shipment_id, item_id, item_name, entered_qty,
-                        received_as, unit_qty, units_per_box
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?);
-                """, (
-                    shipment_id, item_id, item_name, qty,
-                    received_as, unit_qty, units_per_box
-                ))
-
-            cur.execute("""
-                UPDATE shipments
-                SET note = ?, updated_at = ?
-                WHERE id = ?;
-            """, (note.strip(), updated, shipment_id))
-
-            self.conn.commit()
-
-        except Exception:
-            self.conn.rollback()
-            raise
-
-    def correct_legacy_shipment_units(self, ref_number, lines):
-        cur = self.conn.cursor()
-
-        old_rows = self.get_legacy_shipment_lines(ref_number)
-        old_units = {int(row[0]): int(row[2]) for row in old_rows}
-        new_units = {}
-        for item_id, item_name, units in lines:
-            units = int(units)
-            if units < 0:
-                raise ValueError("Shipment units cannot be negative.")
-            if units:
-                new_units[int(item_id)] = new_units.get(int(item_id), 0) + units
-
-        all_ids = set(old_units) | set(new_units)
-        for item_id in all_ids:
-            cur.execute("SELECT name, qty FROM items WHERE id = ?;", (item_id,))
-            row = cur.fetchone()
-            if not row:
-                raise ValueError("An item from this legacy shipment no longer exists.")
-            item_name, current_qty = row
-            delta = new_units.get(item_id, 0) - old_units.get(item_id, 0)
-            if int(current_qty) + delta < 0:
-                raise ValueError(
-                    f"Cannot apply this correction for {item_name}; "
-                    "current inventory would become negative."
-                )
-
-        corrected = now_str()
-        try:
-            self.conn.execute("BEGIN")
-            for item_id in all_ids:
-                delta = new_units.get(item_id, 0) - old_units.get(item_id, 0)
-                if not delta:
-                    continue
-                cur.execute("""
-                    UPDATE items
-                    SET qty = qty + ?,
-                        restock_total = MAX(0, restock_total + ?),
-                        updated_at = ?
-                    WHERE id = ?;
-                """, (delta, delta, corrected, item_id))
-                cur.execute("""
-                    INSERT INTO txns(
-                        type, ref_number, item_id, qty_change, note, created_at
-                    ) VALUES ('SHIPMENT', ?, ?, ?, ?, ?);
-                """, (
-                    ref_number, item_id, delta,
-                    "Legacy shipment correction adjustment",
-                    corrected
-                ))
-            self.conn.commit()
-        except Exception:
-            self.conn.rollback()
-            raise
-
-    def record_shipment(self, ref_number, item_id, quantity, received_as="box", note=""):
-        if quantity <= 0: raise ValueError("Quantity must be > 0.")
-        if received_as not in {"box","unit"}: raise ValueError("Received as must be box or unit.")
-        ref_number=ref_number.strip()
-        if not ref_number: raise ValueError("Shipment number is required.")
-        cur=self.conn.cursor(); cur.execute("SELECT qty,units_per_box FROM items WHERE id=?",(item_id,)); row=cur.fetchone()
-        if not row: raise ValueError("Item not found.")
-        units_added=int(quantity)*(int(row[1]) if received_as=='box' else 1); new_qty=row[0]+units_added
-        self.conn.execute("UPDATE items SET qty=?,restock_total=?,updated_at=? WHERE id=?",(new_qty,new_qty,now_str(),item_id))
-        self.conn.execute("INSERT INTO txns(type,ref_number,item_id,qty_change,note,created_at) VALUES('SHIPMENT',?,?,?,?,?)",
-                          (ref_number,item_id,units_added,f"{quantity} {received_as}(s). {note.strip()}",now_str()))
-        self.conn.commit()
-
     def record_invoice(self, ref_number, item_id, unit_qty, note=""):
         if unit_qty <= 0: raise ValueError("Quantity must be > 0.")
         ref_number=ref_number.strip()
@@ -1935,64 +1709,45 @@ class InventoryDB:
 
         # New-format shipments created after detailed shipment storage was added.
         cur.execute("""
-            SELECT name FROM sqlite_master
-            WHERE type='table' AND name='shipments';
+            SELECT s.id, s.created_at, s.ref_number, COALESCE(s.note,''),
+                   COUNT(sl.id), COALESCE(SUM(sl.unit_qty),0),
+                   CASE WHEN EXISTS(
+                       SELECT 1 FROM txns t
+                       WHERE t.type='SHIPMENT'
+                         AND t.ref_number=s.ref_number
+                         AND LOWER(COALESCE(t.note,'')) LIKE '%correction%'
+                   ) THEN 1 ELSE 0 END
+            FROM shipments s
+            LEFT JOIN shipment_lines sl ON sl.shipment_id=s.id
+            GROUP BY s.id
+            ORDER BY s.id DESC;
         """)
-        has_shipments = cur.fetchone() is not None
-
-        if has_shipments:
-            cur.execute("""
-                SELECT s.id, s.created_at, s.ref_number, COALESCE(s.note,''),
-                       COUNT(sl.id), COALESCE(SUM(sl.unit_qty),0),
-                       CASE WHEN EXISTS(
-                           SELECT 1 FROM txns t
-                           WHERE t.type='SHIPMENT'
-                             AND t.ref_number=s.ref_number
-                             AND LOWER(COALESCE(t.note,'')) LIKE '%correction%'
-                       ) THEN 1 ELSE 0 END
-                FROM shipments s
-                LEFT JOIN shipment_lines sl ON sl.shipment_id=s.id
-                GROUP BY s.id
-                ORDER BY s.id DESC;
-            """)
-            for shipment_id, created_at, ref, note, line_count, units, corrected in cur.fetchall():
-                rows.append((
-                    f"shipment:{ref}",
-                    created_at,
-                    "Shipment",
-                    ref,
-                    note.strip() or "Warehouse Receipt",
-                    f"{int(line_count or 0)} item(s) / +{int(units or 0)} unit(s)",
-                    "Corrected" if corrected else "Completed",
-                ))
+        for shipment_id, created_at, ref, note, line_count, units, corrected in cur.fetchall():
+            rows.append((
+                f"shipment:{ref}",
+                created_at,
+                "Shipment",
+                ref,
+                note.strip() or "Warehouse Receipt",
+                f"{int(line_count or 0)} item(s) / +{int(units or 0)} unit(s)",
+                "Corrected" if corrected else "Completed",
+            ))
 
         # Legacy shipments were recorded only in txns. Group the entire shipment
         # reference into one logical row instead of exposing every item movement.
-        if has_shipments:
-            legacy_sql = """
-                SELECT MIN(t.created_at), t.ref_number,
-                       COUNT(DISTINCT t.item_id),
-                       COALESCE(SUM(t.qty_change),0),
-                       MAX(CASE WHEN LOWER(COALESCE(t.note,'')) LIKE '%correction%'
-                                THEN 1 ELSE 0 END)
-                FROM txns t
-                WHERE t.type='SHIPMENT'
-                  AND NOT EXISTS(
-                      SELECT 1 FROM shipments s WHERE s.ref_number=t.ref_number
-                  )
-                GROUP BY t.ref_number;
-            """
-        else:
-            legacy_sql = """
-                SELECT MIN(t.created_at), t.ref_number,
-                       COUNT(DISTINCT t.item_id),
-                       COALESCE(SUM(t.qty_change),0),
-                       MAX(CASE WHEN LOWER(COALESCE(t.note,'')) LIKE '%correction%'
-                                THEN 1 ELSE 0 END)
-                FROM txns t
-                WHERE t.type='SHIPMENT'
-                GROUP BY t.ref_number;
-            """
+        legacy_sql = """
+            SELECT MIN(t.created_at), t.ref_number,
+                   COUNT(DISTINCT t.item_id),
+                   COALESCE(SUM(t.qty_change),0),
+                   MAX(CASE WHEN LOWER(COALESCE(t.note,'')) LIKE '%correction%'
+                            THEN 1 ELSE 0 END)
+            FROM txns t
+            WHERE t.type='SHIPMENT'
+              AND NOT EXISTS(
+                  SELECT 1 FROM shipments s WHERE s.ref_number=t.ref_number
+              )
+            GROUP BY t.ref_number;
+        """
 
         cur.execute(legacy_sql)
         for created_at, ref, item_count, units, corrected in cur.fetchall():
@@ -2701,11 +2456,6 @@ class App(tk.Tk):
         self.search_var.set("")
         self.refresh_inventory()
 
-    def on_inventory_search_typed(self, event=None):
-        return self._autocomplete_keyrelease(
-            self.search_combo, self.search_var, event
-        )
-
     def on_inventory_search_selected(self, event=None):
         # Highlight the exact row chosen from the autocomplete suggestions.
         selected_name = self.search_var.get().strip()
@@ -3217,10 +2967,6 @@ class App(tk.Tk):
         # If the typed store name exactly matches a saved customer, fill in details.
         self.on_customer_selected()
 
-    def _current_invoice_customer_id(self):
-        customer = self.db.get_customer_by_store_name(self.inv_store_name.get())
-        return customer[0] if customer else None
-
     def on_add_prior_invoice_charge(self):
         customer = self.db.get_customer_by_store_name(
             self.inv_store_name.get().strip()
@@ -3247,11 +2993,7 @@ class App(tk.Tk):
         win.geometry("900x560")
         win.minsize(720, 440)
 
-        if hasattr(self, "_make_scrollable_popup_content"):
-            content = self._make_scrollable_popup_content(win, padding=12)
-        else:
-            content = ttk.Frame(win, padding=12)
-            content.pack(fill="both", expand=True)
+        content = self._make_scrollable_popup_content(win, padding=12)
 
         ttk.Label(
             content,
@@ -3414,11 +3156,7 @@ class App(tk.Tk):
         win.geometry("820x560")
         win.minsize(680, 440)
 
-        if hasattr(self, "_make_scrollable_popup_content"):
-            content = self._make_scrollable_popup_content(win, padding=12)
-        else:
-            content = ttk.Frame(win, padding=12)
-            content.pack(fill="both", expand=True)
+        content = self._make_scrollable_popup_content(win, padding=12)
 
         ttk.Label(
             content,
@@ -3667,7 +3405,6 @@ class App(tk.Tk):
                         pricing_type, surcharge_reason
                     ) in printable_lines
                 ]
-                self.invoice_lines = list(printable_lines)
                 subtotal = 0.0
                 discount_percent = 0.0
                 discount_amount = 0.0
@@ -3760,7 +3497,6 @@ class App(tk.Tk):
 
         rows_html = []
         for index, (item_id, item_name, qty, sale_type, unit_qty, upb, base_price, surcharge_amount, price, _pricing_type, _surcharge_reason) in enumerate(lines, start=1):
-            line_total = price * qty
             rows_html.append(
                 "<tr>"
                 f"<td>{index}</td>"
@@ -5780,9 +5516,6 @@ class App(tk.Tk):
         if popup is not None and popup.winfo_exists():
             popup.withdraw()
         return "break"
-
-    def _filter_item_choices(self, combo, variable, event=None):
-        return self._autocomplete_keyrelease(combo, variable, event)
 
     def _refresh_item_dropdowns(self):
         items = self.db.list_items("")
