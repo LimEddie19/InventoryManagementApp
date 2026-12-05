@@ -1,9 +1,11 @@
 {
-  "version": "1.4.1",
+  "version": "1.5.0",
   "notes": 
     [
-        "When combining invoices, instead of defaulthing to combine all invoice you can select to combine",
-        "PS: Originally it already had this function but now it is more obvious where to select"
+        "Created a working update button that downloads the application from the release page",
+        "GitHub will auto run pyinstaller and attatch the new application throught he release page",
+        "Made error messages User friendly",
+        "Removed old unused/redundant code"
      ],
   "release_url": "https://github.com/LimEddie19/InventoryManagementApp/releases/latest"
 }

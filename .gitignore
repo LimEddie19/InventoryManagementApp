@@ -1,1 +1,13 @@
 inventory.db
+
+# Python / PyInstaller build output
+__pycache__/
+build/
+dist/
+*.spec
+
+# Files created while Stalk runs or updates
+*.bak
+*.exe.new
+*.exe.old
+stalk_settings.json

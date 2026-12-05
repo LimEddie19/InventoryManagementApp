@@ -6,6 +6,9 @@ import sqlite3
 import webbrowser
 import json
 import math
+import sys
+import subprocess
+import tempfile
 import urllib.request
 import urllib.error
 import threading
@@ -16,12 +19,34 @@ from html import escape
 
 
 APP_NAME = "Stalk"
-APP_VERSION = "1.4.1"
+APP_VERSION = "1.5.0"
+
+GITHUB_REPO = "LimEddie19/InventoryManagementApp"
 
 # GitHub-hosted release metadata used by Help > Check for Updates.
 UPDATE_INFO_URL = (
-    "https://raw.githubusercontent.com/LimEddie19/InventoryManagementApp/main/version.json"
+    f"https://raw.githubusercontent.com/{GITHUB_REPO}/main/version.json"
 )
+
+# File names of the ready-to-run builds that the GitHub workflow attaches to
+# each release (see .github/workflows/build-release.yml).
+UPDATE_ASSET_WINDOWS = "Stalk.exe"
+UPDATE_ASSET_LINUX = "Stalk-linux"
+
+# A packaged build is never smaller than this; anything smaller is an error page.
+MIN_UPDATE_SIZE = 1_000_000
+
+
+def is_packaged_app():
+    """True when running as the PyInstaller-built program instead of a .py file."""
+    return bool(getattr(sys, "frozen", False))
+
+
+def app_folder():
+    """Folder that holds the program, its database, invoices and settings."""
+    if is_packaged_app():
+        return os.path.dirname(os.path.abspath(sys.executable))
+    return os.path.dirname(os.path.abspath(__file__))
 
 DB_FILE = "inventory.db"
 SETTINGS_FILE = "stalk_settings.json"
@@ -2341,20 +2366,299 @@ class App(tk.Tk):
             self._save_update_settings()
             dialog.destroy()
 
+        def install_now():
+            dialog.destroy()
+            self.install_update(update_info)
+
         ttk.Button(buttons, text="Later", command=dialog.destroy).pack(side="right")
         if allow_skip:
             ttk.Button(buttons, text="Skip This Version", command=skip_version).pack(
                 side="right", padx=(0, 8)
             )
-        ttk.Button(
-            buttons, text="View Update", style="Big.TButton", command=open_release
-        ).pack(side="right", padx=(0, 8))
+        if self._can_install_updates():
+            ttk.Button(buttons, text="View Details", command=open_release).pack(
+                side="right", padx=(0, 8)
+            )
+            ttk.Button(
+                buttons, text="Install Update", style="Big.TButton", command=install_now
+            ).pack(side="right", padx=(0, 8))
+        else:
+            ttk.Button(
+                buttons, text="View Update", style="Big.TButton", command=open_release
+            ).pack(side="right", padx=(0, 8))
 
         dialog.protocol("WM_DELETE_WINDOW", dialog.destroy)
         dialog.update_idletasks()
         x = self.winfo_rootx() + max((self.winfo_width() - dialog.winfo_width()) // 2, 0)
         y = self.winfo_rooty() + max((self.winfo_height() - dialog.winfo_height()) // 2, 0)
         dialog.geometry(f"+{x}+{y}")
+
+    # ---------- One-click updates (packaged app only) ----------
+    @staticmethod
+    def _can_install_updates():
+        return is_packaged_app() and sys.platform in ("win32", "linux")
+
+    @staticmethod
+    def _update_download_url(update_info):
+        override = str(update_info.get("download_url", "")).strip()
+        if override:
+            return override
+        version = str(update_info.get("version", "")).strip().lstrip("vV")
+        asset = UPDATE_ASSET_WINDOWS if sys.platform == "win32" else UPDATE_ASSET_LINUX
+        return f"https://github.com/{GITHUB_REPO}/releases/download/v{version}/{asset}"
+
+    @staticmethod
+    def _clean_child_environment():
+        """Environment for starting a fresh copy of Stalk.
+
+        A PyInstaller program passes hidden settings to programs it starts; the
+        new version must not reuse the old version's temporary files.
+        """
+        env = dict(os.environ)
+        env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+        for key in list(env):
+            if key == "_MEIPASS2" or key.startswith("_PYI_"):
+                env.pop(key, None)
+        return env
+
+    @staticmethod
+    def remove_leftover_update_files():
+        """Delete the previous version kept aside by the last update, if any."""
+        if not is_packaged_app():
+            return
+        try:
+            os.remove(os.path.abspath(sys.executable) + ".old")
+        except OSError:
+            pass
+
+    def install_update(self, update_info):
+        latest_version = str(update_info.get("version", "")).strip()
+        release_url = str(update_info.get("release_url", "")).strip()
+
+        if not self._can_install_updates():
+            messagebox.showinfo(
+                "Update From GitHub",
+                "This copy of Stalk is running from its Python source file, so it "
+                "cannot update itself.\n\nDownload the latest version from GitHub instead.",
+            )
+            if release_url:
+                webbrowser.open(release_url)
+            return
+
+        program_path = os.path.abspath(sys.executable)
+        program_dir = os.path.dirname(program_path)
+        new_path = program_path + ".new"
+
+        try:
+            with open(new_path, "wb"):
+                pass
+        except OSError:
+            messagebox.showerror(
+                "Cannot Install Update",
+                "Stalk is not allowed to save files in this folder:\n\n"
+                f"{program_dir}\n\n"
+                "Move the Stalk program into a folder you can edit (for example, "
+                "Documents\\Stalk) together with inventory.db, then try again.",
+            )
+            return
+
+        if not messagebox.askyesno(
+            "Install Update",
+            f"Stalk will download version {latest_version}, close, and then reopen "
+            "automatically.\n\n"
+            "A backup copy of your database is made first, and your inventory, "
+            "invoices and settings are kept.\n\n"
+            "Save any work in open windows before continuing. Install now?",
+        ):
+            self._remove_file_quietly(new_path)
+            return
+
+        url = self._update_download_url(update_info)
+
+        progress_win = tk.Toplevel(self)
+        progress_win.title("Updating Stalk")
+        progress_win.transient(self)
+        progress_win.grab_set()
+        progress_win.resizable(False, False)
+        progress_win.protocol("WM_DELETE_WINDOW", lambda: None)
+        body = ttk.Frame(progress_win, padding=18)
+        body.pack(fill="both", expand=True)
+        ttk.Label(
+            body, text=f"Downloading Stalk {latest_version}...", style="Title.TLabel"
+        ).pack(anchor="w")
+        status_var = tk.StringVar(value="Connecting to GitHub...")
+        ttk.Label(body, textvariable=status_var).pack(anchor="w", pady=(10, 6))
+        bar = ttk.Progressbar(body, length=380, mode="determinate", maximum=100)
+        bar.pack(fill="x")
+        progress_win.update_idletasks()
+        x = self.winfo_rootx() + max((self.winfo_width() - progress_win.winfo_width()) // 2, 0)
+        y = self.winfo_rooty() + max((self.winfo_height() - progress_win.winfo_height()) // 2, 0)
+        progress_win.geometry(f"+{x}+{y}")
+
+        def show_progress(done, total):
+            if total:
+                bar["value"] = min(100, done * 100 / total)
+                status_var.set(f"{done / 1_048_576:.1f} MB of {total / 1_048_576:.1f} MB")
+            else:
+                status_var.set(f"{done / 1_048_576:.1f} MB downloaded")
+
+        def fail(title, message):
+            progress_win.destroy()
+            self._remove_file_quietly(new_path)
+            messagebox.showerror(title, message)
+
+        def worker():
+            try:
+                request = urllib.request.Request(
+                    url, headers={"User-Agent": f"{APP_NAME}/{APP_VERSION}"}
+                )
+                with urllib.request.urlopen(request, timeout=30) as response, \
+                        open(new_path, "wb") as out_file:
+                    total = int(response.headers.get("Content-Length") or 0)
+                    done = 0
+                    while True:
+                        chunk = response.read(256 * 1024)
+                        if not chunk:
+                            break
+                        out_file.write(chunk)
+                        done += len(chunk)
+                        self.after(0, show_progress, done, total)
+                if total and done != total:
+                    raise ValueError("The download was interrupted before it finished.")
+                self._check_downloaded_program(new_path)
+            except urllib.error.HTTPError as exc:
+                if exc.code == 404:
+                    self.after(0, fail, "Update Not Ready Yet",
+                               f"Version {latest_version} is still being prepared on GitHub.\n\n"
+                               "Please try again in a few minutes.")
+                else:
+                    self.after(0, fail, "Update Download Failed",
+                               f"GitHub could not provide the update (error {exc.code}).\n\n"
+                               "Please try again later.")
+                return
+            except (urllib.error.URLError, TimeoutError, ConnectionError):
+                self.after(0, fail, "Update Download Failed",
+                           "Stalk could not connect to GitHub.\n\n"
+                           "Check the Internet connection and try again.")
+                return
+            except ValueError as exc:
+                self.after(0, fail, "Update Download Failed",
+                           f"{exc}\n\nYour current version has not been changed.")
+                return
+            except OSError as exc:
+                self.after(0, fail, "Update Download Failed",
+                           f"The update could not be saved to disk.\n\n{exc}")
+                return
+            self.after(0, finish)
+
+        def finish():
+            status_var.set("Backing up your database...")
+            progress_win.update_idletasks()
+            try:
+                if os.path.exists(DB_FILE):
+                    backup = (
+                        f"{DB_FILE}.before_update_{latest_version}_"
+                        f"{datetime.now().strftime('%Y%m%d_%H%M%S')}.bak"
+                    )
+                    shutil.copy2(DB_FILE, backup)
+            except OSError as exc:
+                fail("Update Cancelled",
+                     f"Stalk could not back up the database, so the update was not installed.\n\n{exc}")
+                return
+
+            try:
+                self._start_program_swap(program_path, new_path, program_dir)
+            except Exception as exc:
+                fail("Update Failed",
+                     f"The update could not be installed.\n\n{exc}\n\n"
+                     "Your current version has not been changed.")
+                return
+
+            try:
+                self.db.conn.close()
+            except Exception:
+                pass
+            self.destroy()
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    @staticmethod
+    def _remove_file_quietly(path):
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+    @staticmethod
+    def _check_downloaded_program(path):
+        size = os.path.getsize(path)
+        with open(path, "rb") as program_file:
+            header = program_file.read(4)
+        expected = b"MZ" if sys.platform == "win32" else b"\x7fELF"
+        if size < MIN_UPDATE_SIZE or not header.startswith(expected):
+            raise ValueError("The downloaded file is not a valid Stalk program.")
+
+    def _start_program_swap(self, program_path, new_path, program_dir):
+        """Replace the running program with the downloaded one, then restart it."""
+        env = self._clean_child_environment()
+
+        if sys.platform != "win32":
+            # Linux lets a running program's file be replaced directly.
+            os.chmod(new_path, 0o755)
+            os.replace(new_path, program_path)
+            subprocess.Popen(
+                [program_path], cwd=program_dir, env=env, start_new_session=True,
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            return
+
+        # Windows locks a running .exe, so a small helper script waits for
+        # Stalk to close, swaps the files, and starts the new version. If the
+        # swap fails, the old version is put back and started instead.
+        old_path = program_path + ".old"
+        pid = os.getpid()
+        script = "\r\n".join([
+            "@echo off",
+            f'set "TARGET={program_path}"',
+            f'set "NEW={new_path}"',
+            f'set "OLD={old_path}"',
+            f'set "FOLDER={program_dir}"',
+            "set /a TRIES=0",
+            ":wait",
+            f'tasklist /FI "PID eq {pid}" 2>NUL | find "{pid}" >NUL',
+            "if errorlevel 1 goto swap",
+            "ping -n 2 127.0.0.1 >NUL",
+            "goto wait",
+            ":swap",
+            'if exist "%OLD%" del /F /Q "%OLD%" >NUL 2>&1',
+            'move /Y "%TARGET%" "%OLD%" >NUL 2>&1',
+            "if not errorlevel 1 goto place",
+            "set /a TRIES+=1",
+            "if %TRIES% GEQ 30 goto launch",
+            "ping -n 2 127.0.0.1 >NUL",
+            "goto swap",
+            ":place",
+            'move /Y "%NEW%" "%TARGET%" >NUL 2>&1',
+            'if errorlevel 1 move /Y "%OLD%" "%TARGET%" >NUL 2>&1',
+            ":launch",
+            'start "" /D "%FOLDER%" "%TARGET%"',
+            '(goto) 2>NUL & del "%~f0"',
+            "",
+        ])
+        script_path = os.path.join(
+            tempfile.gettempdir(), f"stalk_update_{pid}.bat"
+        )
+        with open(script_path, "w", encoding="mbcs", newline="") as script_file:
+            script_file.write(script)
+
+        subprocess.Popen(
+            ["cmd.exe", "/c", script_path],
+            cwd=program_dir,
+            env=env,
+            creationflags=subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP,
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            close_fds=True,
+        )
 
     def show_about(self):
         messagebox.showinfo(
@@ -5584,5 +5888,10 @@ class App(tk.Tk):
 
 
 if __name__ == "__main__":
+    if is_packaged_app():
+        # Keep inventory.db, invoices and settings next to the program, no matter
+        # how it was started (shortcut, restart after an update, etc.).
+        os.chdir(app_folder())
+        App.remove_leftover_update_files()
     app = App()
     app.mainloop()

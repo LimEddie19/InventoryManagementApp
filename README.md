@@ -71,7 +71,7 @@ Stalk is a desktop inventory management application built with **Python**, **Tki
 * Built-in version tracking.
 * Manual **Check for Updates**.
 * Background update notifications.
-* GitHub release integration.
+* One-click **Install Update**: downloads the new version from GitHub, backs up the database, and restarts Stalk.
 
 ---
 
@@ -87,19 +87,28 @@ Stalk is a desktop inventory management application built with **Python**, **Tki
 
 ## Installation
 
+Download the latest build from the [Releases page](https://github.com/LimEddie19/InventoryManagementApp/releases/latest).
+
 ### Windows
 
-Run the provided executable.
+1. Download `Stalk.exe`.
+2. Put it in its own folder that you can edit, for example `Documents\Stalk`. Avoid `Program Files`, because Stalk saves its database, invoices and statements next to the program.
+3. Double-click `Stalk.exe` to start it.
 
 ### Linux / Chromebook
 
-Run the compiled Linux executable:
+Download `Stalk-linux` into its own folder, then run:
 
 ```
-./Stalk
+chmod +x Stalk-linux
+./Stalk-linux
 ```
 
-or launch it from the desktop shortcut after installation.
+### Updating
+
+Stalk checks GitHub for a new version when it starts (and from **Help > Check for Updates**). When one is available, click **Install Update**. Stalk downloads it, saves a backup of `inventory.db` (`inventory.db.before_update_<version>_<date>.bak`), closes, and reopens on the new version. Your data stays in the same folder.
+
+When running from the `.py` source file instead of the built program, the update button opens the GitHub release page instead.
 
 ---
 
@@ -111,13 +120,25 @@ Install dependencies and build using PyInstaller:
 pip install pyinstaller
 ```
 
-Change depending on source file name (Placeholder: stalk.py)
-
 ```
-pyinstaller --onefile --windowed --name Stalk stalk.py
+pyinstaller --onefile --windowed --name Stalk Stalk.py
 ```
 
 The executable will be created in the `dist/` directory.
+
+---
+
+## Publishing a New Version
+
+GitHub builds and publishes the program automatically (`.github/workflows/build-release.yml`):
+
+1. Change `APP_VERSION` in the `Stalk*.py` file, for example to `"1.5.0"`.
+2. Change `"version"` in `version.json` to the same number and update `"notes"`.
+3. Commit and push to `main`.
+
+A few minutes later, release `v1.5.0` appears with `Stalk.exe` and `Stalk-linux` attached, and users' copies of Stalk offer the update. The build stops with an error if the two version numbers do not match. Progress is shown in the repository's **Actions** tab.
+
+Keep exactly one `Stalk*.py` file in the repository; the build uses it.
 
 ---
 
@@ -129,7 +150,7 @@ Stalk follows **Semantic Versioning**.
 * **Minor** – New features
 * **Patch** – Bug fixes
 
-Current Release: **v1.1.0**
+Current Release: see `version.json`
 
 ---
 
