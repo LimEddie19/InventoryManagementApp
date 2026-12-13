@@ -71,6 +71,11 @@ def money(value):
     return f"${float(value):,.2f}"
 
 
+def weighted_daily_usage(sold_last_30, sold_31_60, sold_61_90):
+    """Average units sold per day, weighting recent months more (60% / 30% / 10%)."""
+    return (sold_last_30 / 30) * .60 + (sold_31_60 / 30) * .30 + (sold_61_90 / 30) * .10
+
+
 def parse_whole_number(value, field_name, default=None):
     """Turn typed text into a whole number, with a plain-English error message."""
     text = str(value if value is not None else "").strip().replace(",", "")
@@ -347,6 +352,34 @@ class InventoryDB:
         );
         """)
         self._ensure_monthly_statement_columns()
+
+        # Planned orders sent to the supplier. Stock only changes once an order is
+        # received and saved through Add Shipment.
+        self.conn.execute("""
+        CREATE TABLE IF NOT EXISTS shipment_orders (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            order_number TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','received','cancelled')),
+            target_days INTEGER,
+            note TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            received_at TEXT,
+            shipment_id INTEGER,
+            FOREIGN KEY(shipment_id) REFERENCES shipments(id)
+        );
+        """)
+        self.conn.execute("""
+        CREATE TABLE IF NOT EXISTS shipment_order_lines (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            order_id INTEGER NOT NULL,
+            item_id INTEGER NOT NULL,
+            item_name TEXT NOT NULL,
+            boxes INTEGER NOT NULL CHECK(boxes > 0),
+            suggested_boxes INTEGER NOT NULL DEFAULT 0,
+            FOREIGN KEY(order_id) REFERENCES shipment_orders(id) ON DELETE CASCADE
+        );
+        """)
         self.conn.commit()
 
     def _ensure_item_columns(self):
@@ -516,6 +549,19 @@ class InventoryDB:
 
         if count > 0:
             raise ValueError("Cannot delete item that has transaction history.")
+
+        cur.execute("""
+            SELECT o.order_number FROM shipment_order_lines l
+            JOIN shipment_orders o ON o.id = l.order_id
+            WHERE l.item_id = ? AND o.status = 'pending'
+            ORDER BY o.id LIMIT 1;
+        """, (item_id,))
+        pending = cur.fetchone()
+        if pending:
+            raise ValueError(
+                f"Cannot delete this item because it is on pending shipment order {pending[0]}. "
+                "Remove it from that order first (Shipment Planner tab)."
+            )
 
         self.conn.execute("DELETE FROM items WHERE id = ?", (item_id,))
         self.conn.commit()
@@ -1641,7 +1687,9 @@ class InventoryDB:
         """, (int(year),))
         return cur.fetchall()
 
-    def record_full_shipment(self, ref_number, lines, note=""):
+    def record_full_shipment(self, ref_number, lines, note="", order_id=None):
+        """Save a received shipment and add its stock. If order_id is given, that
+        pending shipment order is marked received in the same transaction."""
         ref_number = ref_number.strip()
         if not ref_number:
             raise ValueError("Shipment number is required.")
@@ -1653,6 +1701,14 @@ class InventoryDB:
 
         try:
             self.conn.execute("BEGIN")
+            if order_id is not None:
+                cur.execute("SELECT order_number, status FROM shipment_orders WHERE id = ?;", (order_id,))
+                order = cur.fetchone()
+                if not order or order[1] != "pending":
+                    raise ValueError(
+                        "The shipment order loaded into this list is no longer pending "
+                        "(it was received or cancelled). Click Clear Lines and start again."
+                    )
             cur.execute("""
                 INSERT INTO shipments(ref_number, note, created_at, updated_at)
                 VALUES (?, ?, ?, ?);
@@ -1711,12 +1767,131 @@ class InventoryDB:
                     created,
                 ))
 
+            if order_id is not None:
+                cur.execute("""
+                    UPDATE shipment_orders
+                    SET status = 'received', received_at = ?, updated_at = ?, shipment_id = ?
+                    WHERE id = ?;
+                """, (created, created, shipment_id, order_id))
+
             self.conn.commit()
             return shipment_id
 
         except Exception:
             self.conn.rollback()
             raise
+
+    # ---------- Shipment orders (planned, not yet received) ----------
+    def next_shipment_order_number(self):
+        prefix = f"PO-{datetime.now().strftime('%Y%m%d')}-"
+        cur = self.conn.cursor()
+        cur.execute("SELECT order_number FROM shipment_orders WHERE order_number LIKE ?;", (prefix + "%",))
+        used = {row[0] for row in cur.fetchall()}
+        n = 1
+        while f"{prefix}{n}" in used:
+            n += 1
+        return f"{prefix}{n}"
+
+    def list_shipment_orders(self, include_closed=False):
+        """(id, order_number, status, created_at, received_at, note, line_count, total_boxes)"""
+        where = "" if include_closed else "WHERE o.status = 'pending'"
+        cur = self.conn.cursor()
+        cur.execute(f"""
+            SELECT o.id, o.order_number, o.status, o.created_at, o.received_at, o.note,
+                   COUNT(l.id), COALESCE(SUM(l.boxes), 0)
+            FROM shipment_orders o
+            LEFT JOIN shipment_order_lines l ON l.order_id = o.id
+            {where}
+            GROUP BY o.id
+            ORDER BY CASE o.status WHEN 'pending' THEN 0 ELSE 1 END, o.id DESC;
+        """)
+        return cur.fetchall()
+
+    def get_shipment_order(self, order_id):
+        """(id, order_number, status, target_days, note, created_at, updated_at, received_at)"""
+        cur = self.conn.cursor()
+        cur.execute("""
+            SELECT id, order_number, status, target_days, note, created_at, updated_at, received_at
+            FROM shipment_orders WHERE id = ?;
+        """, (order_id,))
+        return cur.fetchone()
+
+    def get_shipment_order_lines(self, order_id):
+        """(item_id, item_name, boxes, suggested_boxes, sku, weight, units_per_box, item_exists).
+        Item details come from inventory when the item still exists."""
+        cur = self.conn.cursor()
+        cur.execute("""
+            SELECT l.item_id, COALESCE(i.name, l.item_name), l.boxes, l.suggested_boxes,
+                   i.sku, i.weight, COALESCE(i.units_per_box, 1), i.id IS NOT NULL
+            FROM shipment_order_lines l
+            LEFT JOIN items i ON i.id = l.item_id
+            WHERE l.order_id = ?
+            ORDER BY l.id;
+        """, (order_id,))
+        return cur.fetchall()
+
+    def save_shipment_order(self, order_id, order_number, note, target_days, lines):
+        """Create (order_id None) or update a pending order. lines: (item_id, item_name,
+        boxes, suggested_boxes). Returns the order id."""
+        order_number = (order_number or "").strip()
+        if not order_number:
+            raise ValueError("Order # is required.")
+        if not lines:
+            raise ValueError("The order has no items. Add at least one item first.")
+        for _item_id, name, boxes, _suggested in lines:
+            if int(boxes) < 1:
+                raise ValueError(f"Boxes for {name} must be at least 1.")
+
+        cur = self.conn.cursor()
+        cur.execute(
+            "SELECT 1 FROM shipment_orders WHERE order_number = ? AND id IS NOT ? AND status != 'cancelled';",
+            (order_number, order_id),
+        )
+        if cur.fetchone():
+            raise ValueError(f"Another shipment order already uses the number {order_number}. Choose a different Order #.")
+
+        now = now_str()
+        try:
+            if order_id is None:
+                cur.execute("""
+                    INSERT INTO shipment_orders(order_number, status, target_days, note, created_at, updated_at)
+                    VALUES (?, 'pending', ?, ?, ?, ?);
+                """, (order_number, target_days, (note or "").strip(), now, now))
+                order_id = cur.lastrowid
+            else:
+                cur.execute("SELECT status FROM shipment_orders WHERE id = ?;", (order_id,))
+                row = cur.fetchone()
+                if not row:
+                    raise ValueError("That shipment order no longer exists.")
+                if row[0] != "pending":
+                    raise ValueError(f"This order is already {row[0]} and can no longer be changed.")
+                cur.execute("""
+                    UPDATE shipment_orders SET order_number = ?, target_days = ?, note = ?, updated_at = ?
+                    WHERE id = ?;
+                """, (order_number, target_days, (note or "").strip(), now, order_id))
+                cur.execute("DELETE FROM shipment_order_lines WHERE order_id = ?;", (order_id,))
+
+            cur.executemany("""
+                INSERT INTO shipment_order_lines(order_id, item_id, item_name, boxes, suggested_boxes)
+                VALUES (?, ?, ?, ?, ?);
+            """, [(order_id, item_id, name, int(boxes), int(suggested or 0))
+                  for item_id, name, boxes, suggested in lines])
+            self.conn.commit()
+            return order_id
+        except Exception:
+            self.conn.rollback()
+            raise
+
+    def cancel_shipment_order(self, order_id):
+        cur = self.conn.cursor()
+        cur.execute("""
+            UPDATE shipment_orders SET status = 'cancelled', updated_at = ?
+            WHERE id = ? AND status = 'pending';
+        """, (now_str(), order_id))
+        if cur.rowcount == 0:
+            self.conn.rollback()
+            raise ValueError("Only pending orders can be cancelled.")
+        self.conn.commit()
 
     def record_invoice(self, ref_number, item_id, unit_qty, note=""):
         if unit_qty <= 0: raise ValueError("Quantity must be greater than zero.")
@@ -1980,6 +2155,7 @@ class App(tk.Tk):
 
         self.tab_inventory_page, self.tab_inventory = self._create_scrollable_area(self.notebook)
         self.tab_shipment_page, self.tab_shipment = self._create_scrollable_area(self.notebook)
+        self.tab_planner_page, self.tab_planner = self._create_scrollable_area(self.notebook)
         self.tab_invoice_page, self.tab_invoice = self._create_scrollable_area(self.notebook)
         self.tab_customers_page, self.tab_customers = self._create_scrollable_area(self.notebook)
         self.tab_refunds_page, self.tab_refunds = self._create_scrollable_area(self.notebook)
@@ -1989,6 +2165,7 @@ class App(tk.Tk):
 
         self.notebook.add(self.tab_inventory_page, text="Inventory")
         self.notebook.add(self.tab_shipment_page, text="Add Shipment")
+        self.notebook.add(self.tab_planner_page, text="Shipment Planner")
         self.notebook.add(self.tab_invoice_page, text="Record Invoice")
         self.notebook.add(self.tab_customers_page, text="Customer Management")
         self.notebook.add(self.tab_refunds_page, text="Refunds / Accounts")
@@ -1997,6 +2174,7 @@ class App(tk.Tk):
         self.notebook.add(self.tab_history_page, text="History")
         self.tab_inventory._notebook_page = self.tab_inventory_page
         self.tab_shipment._notebook_page = self.tab_shipment_page
+        self.tab_planner._notebook_page = self.tab_planner_page
         self.tab_invoice._notebook_page = self.tab_invoice_page
         self.tab_customers._notebook_page = self.tab_customers_page
         self.tab_refunds._notebook_page = self.tab_refunds_page
@@ -2006,6 +2184,7 @@ class App(tk.Tk):
 
         self._build_inventory_tab()
         self._build_shipment_tab()
+        self._build_shipment_planner_tab()
         self._build_invoice_tab()
         self._build_customer_management_tab()
         self._build_refunds_tab()
@@ -2021,6 +2200,7 @@ class App(tk.Tk):
         file_menu = tk.Menu(menu_bar, tearoff=False)
         file_menu.add_command(label="New Invoice", command=lambda: self._select_tab(self.tab_invoice))
         file_menu.add_command(label="New Shipment", command=lambda: self._select_tab(self.tab_shipment))
+        file_menu.add_command(label="Plan Next Shipment", command=lambda: self._select_tab(self.tab_planner))
         file_menu.add_separator()
         file_menu.add_command(label="Export Inventory CSV", command=lambda: self.export_treeview_csv(self.tree, "inventory"))
         file_menu.add_command(label="Export Customers CSV", command=lambda: self.export_treeview_csv(self.customer_tree, "customers"))
@@ -2119,6 +2299,10 @@ class App(tk.Tk):
             self.db = InventoryDB(DB_FILE)
             self.shipment_lines.clear()
             self.invoice_lines.clear()
+            self.ship_order_id = None
+            self._ship_update_order_banner()
+            self.refresh_shipment_lines()
+            self._plan_reset_editor()
             self.auto_save_completed_monthly_statements()
             self.refresh_all()
             messagebox.showinfo(
@@ -2955,7 +3139,7 @@ class App(tk.Tk):
         for item_id,name,sku,box_price,unit_price,upb,weight,qty,s0,s1,s2,updated in self.db.list_items(self.search_var.get()):
             full_boxes = qty // upb; loose_units = qty % upb
             inventory_value = full_boxes * box_price + loose_units * unit_price
-            avg=(s0/30)*.60+(s1/30)*.30+(s2/30)*.10
+            avg=weighted_daily_usage(s0,s1,s2)
             if qty<=0: days="0.0"; priority="Out of Stock"; tag="critical"
             elif avg<=0: days="—"; priority="No recent sales"; tag=""
             else:
@@ -2966,6 +3150,819 @@ class App(tk.Tk):
                 else: priority="Healthy"; tag=""
             self.tree.insert("","end",iid=str(item_id),values=(name,sku,weight,upb,money(box_price),money(unit_price),qty,full_boxes,loose_units,money(inventory_value),f"{avg:.2f}",days,priority,updated),tags=(tag,) if tag else ())
         self._refresh_item_dropdowns()
+
+    # ---------- Shipment Planner ----------
+    PLAN_DEFAULT_TARGET_DAYS = 60  # orders usually take 2-3 months to arrive
+    ORDER_STATUS_LABELS = {"pending": "Pending", "received": "Received", "cancelled": "Cancelled"}
+
+    def _build_shipment_planner_tab(self):
+        self.plan_lines = {}  # item_id -> line details shown in the order editor
+        self.plan_order_id = None  # saved order being edited; None means a new, unsaved order
+        self.plan_dirty = False
+        self._plan_loading = False
+        self._plan_cell_editor = None
+        self.plan_target = tk.StringVar(value=str(self.PLAN_DEFAULT_TARGET_DAYS))
+        self.plan_item = tk.StringVar()
+        self.plan_boxes = tk.StringVar()
+        self.plan_order_number = tk.StringVar()
+        self.plan_note = tk.StringVar()
+        self.plan_show_closed = tk.BooleanVar(value=False)
+
+        # --- Saved orders ---
+        self.orders_box = ttk.LabelFrame(self.tab_planner, text="Shipment Orders", padding=12)
+        self.orders_box.pack(fill="x", pady=(0, 10))
+
+        orders_actions = ttk.Frame(self.orders_box)
+        orders_actions.pack(fill="x", pady=(0, 8))
+        ttk.Button(orders_actions, text="Open / Edit", style="Big.TButton",
+                   command=self.on_order_open).pack(side="left")
+        ttk.Button(orders_actions, text="Export to Excel", style="Big.TButton",
+                   command=self.on_order_export).pack(side="left", padx=(8, 0))
+        ttk.Button(orders_actions, text="Received → Send to Add Shipment", style="Big.TButton",
+                   command=self.on_order_receive).pack(side="left", padx=(8, 0))
+        ttk.Button(orders_actions, text="Cancel Order", style="Big.TButton",
+                   command=self.on_order_cancel).pack(side="left", padx=(8, 0))
+        ttk.Checkbutton(orders_actions, text="Show received and cancelled orders",
+                        variable=self.plan_show_closed,
+                        command=self.refresh_shipment_orders).pack(side="left", padx=16)
+
+        orders_frame = ttk.Frame(self.orders_box)
+        orders_frame.pack(fill="x")
+        ocols = ("number", "status", "created", "items", "boxes", "received", "note")
+        oheadings = {
+            "number": ("Order #", 170, "w"),
+            "status": ("Status", 100, "center"),
+            "created": ("Created", 140, "center"),
+            "items": ("Items", 70, "center"),
+            "boxes": ("Boxes", 80, "center"),
+            "received": ("Received", 140, "center"),
+            "note": ("Note", 360, "w"),
+        }
+        self.orders_tree = ttk.Treeview(orders_frame, columns=ocols, show="headings", height=5, selectmode="browse")
+        for col in ocols:
+            text, width, anchor = oheadings[col]
+            self.orders_tree.heading(col, text=text)
+            self.orders_tree.column(col, width=width, anchor=anchor)
+        self.orders_tree.tag_configure("received", background="#e2efda")
+        self.orders_tree.tag_configure("cancelled", foreground="#888888")
+        ovsb = ttk.Scrollbar(orders_frame, orient="vertical", command=self.orders_tree.yview)
+        self.orders_tree.configure(yscrollcommand=ovsb.set)
+        self.orders_tree.pack(side="left", fill="x", expand=True)
+        ovsb.pack(side="right", fill="y")
+        self.orders_tree.bind("<Double-1>", lambda event: self.on_order_open())
+
+        ttk.Label(
+            self.orders_box,
+            text=("Saved orders stay Pending until the shipment physically arrives. Then select the order, "
+                  "click Received → Send to Add Shipment, check the lines against what arrived, and save it there."),
+            foreground="#666", wraplength=1100, justify="left",
+        ).pack(anchor="w", pady=(8, 0))
+
+        # --- Order editor ---
+        box = ttk.LabelFrame(self.tab_planner, text="Order Editor", padding=12)
+        box.pack(fill="x", pady=(0, 10))
+
+        self.plan_status_label = ttk.Label(box, text="", font=("Segoe UI", 11, "bold"), foreground="#1F4E78")
+        self.plan_status_label.pack(anchor="w", pady=(0, 4))
+
+        r0 = ttk.Frame(box); r0.pack(fill="x", pady=6)
+        ttk.Label(r0, text="Order #:", width=22).pack(side="left")
+        ttk.Entry(r0, textvariable=self.plan_order_number, width=24).pack(side="left", padx=8)
+        ttk.Label(r0, text="Note (printed on the Excel order):").pack(side="left", padx=(8, 0))
+        ttk.Entry(r0, textvariable=self.plan_note, width=50).pack(side="left", padx=8)
+        self.plan_order_number.trace_add("write", lambda *args: self._plan_field_changed())
+        self.plan_note.trace_add("write", lambda *args: self._plan_field_changed())
+
+        r1 = ttk.Frame(box); r1.pack(fill="x", pady=6)
+        ttk.Label(r1, text="Target days on hand:", width=22).pack(side="left")
+        target_entry = ttk.Entry(r1, textvariable=self.plan_target, width=8)
+        target_entry.pack(side="left", padx=8)
+        target_entry.bind("<Return>", lambda event: self.on_generate_shipment_plan())
+        ttk.Button(r1, text="Generate Suggested List", style="Big.TButton",
+                   command=self.on_generate_shipment_plan).pack(side="left", padx=(4, 0))
+        ttk.Label(
+            r1,
+            text="Suggests every item with fewer days on hand than the target, in full boxes.",
+            foreground="#666"
+        ).pack(side="left", padx=12)
+
+        r2 = ttk.Frame(box); r2.pack(fill="x", pady=6)
+        ttk.Label(r2, text="Item:", width=22).pack(side="left")
+        self.plan_item_cb = ttk.Combobox(r2, textvariable=self.plan_item, width=40)
+        self.plan_item_cb.pack(side="left", padx=8)
+        self._configure_item_autocomplete(self.plan_item_cb, self.plan_item)
+        ttk.Label(r2, text="Boxes:").pack(side="left", padx=(8, 0))
+        boxes_entry = ttk.Entry(r2, textvariable=self.plan_boxes, width=8)
+        boxes_entry.pack(side="left", padx=8)
+        boxes_entry.bind("<Return>", lambda event: self.on_plan_add_or_update())
+        ttk.Button(r2, text="Add / Update Item", style="Big.TButton",
+                   command=self.on_plan_add_or_update).pack(side="left", padx=(4, 0))
+        ttk.Label(r2, text="Leave Boxes blank to use the suggested amount.",
+                  foreground="#666").pack(side="left", padx=12)
+
+        action_row = ttk.Frame(self.tab_planner)
+        action_row.pack(fill="x", pady=(0, 10))
+        self.plan_save_btn = ttk.Button(action_row, text="Save as Pending Order", style="Big.TButton",
+                                        command=self.on_plan_save_order)
+        self.plan_save_btn.pack(side="left")
+        ttk.Button(action_row, text="New Order", style="Big.TButton",
+                   command=self.on_plan_new_order).pack(side="left", padx=(8, 0))
+        ttk.Button(action_row, text="Remove Selected", style="Big.TButton",
+                   command=self.on_plan_remove_selected).pack(side="left", padx=(8, 0))
+        ttk.Button(action_row, text="Clear List", style="Big.TButton",
+                   command=self.on_plan_clear).pack(side="left", padx=(8, 0))
+        ttk.Button(action_row, text="Export to Excel", style="Big.TButton",
+                   command=self.on_plan_export_excel).pack(side="left", padx=(8, 0))
+        self.plan_summary = ttk.Label(action_row, text="", font=("Segoe UI", 12, "bold"))
+        self.plan_summary.pack(side="left", padx=16)
+
+        table_frame = ttk.Frame(self.tab_planner)
+        table_frame.pack(fill="both", expand=True)
+
+        cols = ("name", "sku", "weight", "upb", "stock", "daily", "doh", "suggested", "boxes", "units", "doh_after")
+        headings = {
+            "name": ("Item Name", 240, "w"),
+            "sku": ("SKU", 110, "center"),
+            "weight": ("Weight", 100, "center"),
+            "upb": ("Units/Box", 80, "center"),
+            "stock": ("Current Units", 100, "center"),
+            "daily": ("Avg Daily Out", 105, "center"),
+            "doh": ("Days On Hand", 105, "center"),
+            "suggested": ("Suggested Boxes", 120, "center"),
+            "boxes": ("Order Boxes ✎", 115, "center"),
+            "units": ("Order Units", 100, "center"),
+            "doh_after": ("Days On Hand After", 140, "center"),
+        }
+        self.plan_tree = ttk.Treeview(table_frame, columns=cols, show="headings", height=14)
+        for col in cols:
+            text, width, anchor = headings[col]
+            self.plan_tree.heading(col, text=text)
+            self.plan_tree.column(col, width=width, anchor=anchor)
+
+        self.plan_tree.tag_configure("watch", background="#fff2a8")
+        self.plan_tree.tag_configure("low", background="#ffd59a")
+        self.plan_tree.tag_configure("critical", background="#ffc7ce")
+
+        vsb = ttk.Scrollbar(table_frame, orient="vertical", command=self.plan_tree.yview)
+        self.plan_tree.configure(yscrollcommand=vsb.set)
+        self.plan_tree.pack(side="left", fill="both", expand=True)
+        vsb.pack(side="right", fill="y")
+
+        self.plan_tree.bind("<Double-1>", self._plan_begin_cell_edit)
+        self.plan_tree.bind("<Delete>", lambda event: self.on_plan_remove_selected())
+        self.plan_tree.bind("<<TreeviewSelect>>", self._plan_on_select)
+
+        ttk.Label(
+            self.tab_planner,
+            text=("Double-click a row to change its box count, or select it and use Add / Update Item. "
+                  "Press Delete to remove the selected rows. Suggested amount = target days x average daily usage, "
+                  "minus current stock, rounded up to full boxes. Stock only changes once the order is received."),
+            foreground="#666",
+            wraplength=1100,
+            justify="left",
+        ).pack(anchor="w", pady=(8, 0))
+
+        self._plan_reset_editor()
+        self.refresh_shipment_orders()
+
+    # --- editor state ---
+    def _plan_field_changed(self):
+        if not self._plan_loading:
+            self._plan_set_dirty(True)
+
+    def _plan_set_dirty(self, dirty=True):
+        self.plan_dirty = dirty
+        self._plan_update_status()
+
+    def _plan_update_status(self):
+        number = self.plan_order_number.get().strip() or "(no number)"
+        if self.plan_order_id is None:
+            text = f"New order {number}  —  not saved yet"
+            self.plan_save_btn.config(text="Save as Pending Order")
+        else:
+            text = f"Editing pending order {number}"
+            if self.plan_dirty:
+                text += "  —  unsaved changes"
+            self.plan_save_btn.config(text="Save Changes")
+        self.plan_status_label.config(text=text)
+
+    def _plan_confirm_discard(self, action):
+        """Ask before throwing away unsaved editor changes. Returns True to go ahead."""
+        if not self.plan_dirty or (self.plan_order_id is None and not self.plan_lines):
+            return True
+        return messagebox.askyesno(
+            "Unsaved Changes",
+            f"The order editor has changes that are not saved.\n\nDiscard them and {action}?"
+        )
+
+    def _plan_reset_editor(self):
+        """Start a fresh, empty order with the next free order number."""
+        self._plan_cancel_cell_edit()
+        self.plan_lines = {}
+        self.plan_order_id = None
+        self._plan_loading = True
+        try:
+            self.plan_order_number.set(self.db.next_shipment_order_number())
+            self.plan_note.set("")
+            self.plan_target.set(str(self.PLAN_DEFAULT_TARGET_DAYS))
+        finally:
+            self._plan_loading = False
+        self.plan_item.set("")
+        self.plan_boxes.set("")
+        self._plan_set_dirty(False)
+        self._plan_render()
+
+    def _plan_load_order(self, order):
+        order_id, number, _status, target_days, note = order[:5]
+        stats = self._plan_item_stats()
+        self._plan_cancel_cell_edit()
+        self.plan_lines = {}
+        missing = []
+        for item_id, name, boxes, suggested, *_rest in self.db.get_shipment_order_lines(order_id):
+            if item_id in stats:
+                self.plan_lines[item_id] = dict(stats[item_id], suggested=suggested, boxes=boxes)
+            else:
+                missing.append(name)
+        self.plan_order_id = order_id
+        self._plan_loading = True
+        try:
+            self.plan_order_number.set(number)
+            self.plan_note.set(note or "")
+            self.plan_target.set(str(target_days or self.PLAN_DEFAULT_TARGET_DAYS))
+        finally:
+            self._plan_loading = False
+        self.plan_item.set("")
+        self.plan_boxes.set("")
+        self._plan_set_dirty(bool(missing))
+        self._plan_render()
+        if missing:
+            messagebox.showwarning(
+                "Items Removed",
+                "These items are no longer in inventory and were taken off the order:\n\n"
+                + "\n".join(missing) + "\n\nClick Save Changes to keep the order without them."
+            )
+
+    def on_plan_new_order(self):
+        if self._plan_confirm_discard("start a new order"):
+            self._plan_reset_editor()
+
+    def on_plan_save_order(self):
+        """Save the editor as a pending order. Returns True when saved."""
+        self._plan_commit_cell_edit()
+        if not self.plan_lines:
+            messagebox.showerror("Error", "The order has no items. Generate a suggested list or add items first.")
+            return False
+        try:
+            target_days = self._plan_target_days()
+        except ValueError:
+            target_days = None
+        number = self.plan_order_number.get().strip()
+        lines = []
+        for iid in self.plan_tree.get_children():  # keep the on-screen order
+            line = self.plan_lines[int(iid)]
+            lines.append((int(iid), line["name"], line["boxes"], line["suggested"]))
+        was_new = self.plan_order_id is None
+        try:
+            order_id = self.db.save_shipment_order(self.plan_order_id, number, self.plan_note.get(), target_days, lines)
+        except (ValueError, sqlite3.Error) as exc:
+            messagebox.showerror("Error", str(exc))
+            return False
+
+        self.plan_order_id = order_id
+        self._plan_set_dirty(False)
+        self.refresh_shipment_orders(select=order_id)
+        if was_new:
+            messagebox.showinfo(
+                "Order Saved",
+                f"Shipment order {number} was saved as Pending.\n\n"
+                "Stock does not change yet. When the shipment arrives, select the order under "
+                "Shipment Orders and click Received → Send to Add Shipment."
+            )
+        else:
+            messagebox.showinfo("Order Saved", f"Changes to shipment order {number} were saved.")
+        return True
+
+    # --- saved orders list ---
+    def refresh_shipment_orders(self, select=None):
+        tree = self.orders_tree
+        previous = tree.selection()
+        for row in tree.get_children():
+            tree.delete(row)
+        pending = 0
+        for order_id, number, status, created, received, note, count, boxes in \
+                self.db.list_shipment_orders(include_closed=self.plan_show_closed.get()):
+            pending += status == "pending"
+            tree.insert(
+                "", "end", iid=str(order_id),
+                values=(number, self.ORDER_STATUS_LABELS.get(status, status), created, count, boxes,
+                        received or "", note or ""),
+                tags=(status,),
+            )
+        if not self.plan_show_closed.get():
+            self.orders_box.config(text=f"Shipment Orders  ({pending} pending)")
+        else:
+            self.orders_box.config(text="Shipment Orders  (all)")
+
+        target = str(select) if select is not None else (previous[0] if previous else None)
+        if target and tree.exists(target):
+            tree.selection_set(target)
+            tree.see(target)
+
+    def _selected_order(self):
+        """The order selected in the Shipment Orders table, or None after showing an error."""
+        selected = self.orders_tree.selection()
+        if not selected:
+            messagebox.showerror("Error", "Select a shipment order in the Shipment Orders table first.")
+            return None
+        order = self.db.get_shipment_order(int(selected[0]))
+        if order is None:
+            messagebox.showerror("Error", "That shipment order no longer exists.")
+            self.refresh_shipment_orders()
+        return order
+
+    def on_order_open(self):
+        order = self._selected_order()
+        if order is None:
+            return
+        order_id, number, status = order[:3]
+        if status != "pending":
+            messagebox.showinfo(
+                "Order Closed",
+                f"Order {number} is {self.ORDER_STATUS_LABELS.get(status, status).lower()} "
+                "and can no longer be edited.\n\nYou can still export it to Excel."
+            )
+            return
+        if order_id == self.plan_order_id and not self.plan_dirty:
+            return  # already open
+        if not self._plan_confirm_discard(f"open order {number}"):
+            return
+        self._plan_load_order(order)
+
+    def on_order_export(self):
+        order = self._selected_order()
+        if order is None:
+            return
+        order_id, number, _status, _target, note, created = order[:6]
+        if order_id == self.plan_order_id and self.plan_dirty:
+            answer = messagebox.askyesnocancel(
+                "Unsaved Changes",
+                f"Order {number} has unsaved changes in the editor.\n\n"
+                "Save them before exporting?\n(No exports the last saved version.)"
+            )
+            if answer is None:
+                return
+            if answer:
+                if not self.on_plan_save_order():
+                    return
+                order = self.db.get_shipment_order(order_id)
+                number, note = order[1], order[4]
+        rows = [(name, sku, weight, upb, boxes)
+                for _item_id, name, boxes, _suggested, sku, weight, upb, _exists
+                in self.db.get_shipment_order_lines(order_id)]
+        self._write_order_excel(number, (created or "")[:10], note, rows)
+
+    def on_order_receive(self):
+        order = self._selected_order()
+        if order is None:
+            return
+        order_id, number, status, _target, note = order[:5]
+        if status != "pending":
+            messagebox.showerror(
+                "Error",
+                f"Order {number} is already {self.ORDER_STATUS_LABELS.get(status, status).lower()}."
+            )
+            return
+        if order_id == self.plan_order_id and self.plan_dirty:
+            answer = messagebox.askyesnocancel(
+                "Unsaved Changes",
+                f"Order {number} has unsaved changes in the editor.\n\n"
+                "Save them first?\n(No uses the last saved version.)"
+            )
+            if answer is None:
+                return
+            if answer and not self.on_plan_save_order():
+                return
+
+        lines, missing = [], []
+        for item_id, name, boxes, _suggested, _sku, _weight, upb, exists in self.db.get_shipment_order_lines(order_id):
+            if exists:
+                lines.append((item_id, name, boxes, "box", boxes * max(int(upb or 1), 1)))
+            else:
+                missing.append(name)
+        if not lines:
+            messagebox.showerror("Error", f"Order {number} has no items that are still in inventory.")
+            return
+
+        if self.shipment_lines and not messagebox.askyesno(
+            "Replace Shipment Lines",
+            "The Add Shipment tab has lines that are not saved yet.\n\n"
+            f"Replace them with the items from order {number}?"
+        ):
+            return
+
+        self.shipment_lines.clear()
+        self.shipment_lines.extend(lines)
+        self.ship_ref.set(number)
+        self.ship_note.set(note or "")
+        self.ship_qty.set("")
+        self.ship_order_id = order_id
+        self._ship_update_order_banner()
+        self.refresh_shipment_lines()
+        self._select_tab(self.tab_shipment)
+
+        if missing:
+            messagebox.showwarning(
+                "Items Skipped",
+                "These items are no longer in inventory and were left out:\n\n" + "\n".join(missing)
+            )
+
+    def on_order_cancel(self):
+        order = self._selected_order()
+        if order is None:
+            return
+        order_id, number, status = order[:3]
+        if status != "pending":
+            messagebox.showerror("Error", "Only pending orders can be cancelled.")
+            return
+        if not messagebox.askyesno(
+            "Cancel Order",
+            f"Cancel shipment order {number}?\n\nIt will be kept in the list as Cancelled "
+            "(tick “Show received and cancelled orders” to see it) but can no longer be edited or received."
+        ):
+            return
+        try:
+            self.db.cancel_shipment_order(order_id)
+        except (ValueError, sqlite3.Error) as exc:
+            messagebox.showerror("Error", str(exc))
+            return
+        if self.plan_order_id == order_id:
+            self._plan_reset_editor()
+        if getattr(self, "ship_order_id", None) == order_id:
+            self.ship_order_id = None
+            self._ship_update_order_banner()
+        self.refresh_shipment_orders()
+
+    # --- suggestion maths ---
+    def _plan_target_days(self):
+        days = parse_whole_number(self.plan_target.get(), "Target days on hand")
+        if days < 1:
+            raise ValueError("Target days on hand must be at least 1.")
+        return days
+
+    def _plan_item_stats(self):
+        """Current stock and usage for every item, keyed by item id."""
+        stats = {}
+        for item_id, name, sku, _box_price, _unit_price, upb, weight, qty, s0, s1, s2, _updated in self.db.list_items(""):
+            stats[item_id] = {
+                "name": name, "sku": sku, "weight": weight,
+                "upb": max(int(upb or 1), 1), "qty": int(qty or 0),
+                "avg": weighted_daily_usage(s0, s1, s2),
+            }
+        return stats
+
+    @staticmethod
+    def _plan_suggested_boxes(stats, target_days):
+        """Full boxes needed to bring an item up to the target days on hand (0 if none)."""
+        needed_units = target_days * stats["avg"] - max(stats["qty"], 0)
+        if stats["avg"] <= 0 or needed_units <= 0:
+            return 0
+        return math.ceil(needed_units / stats["upb"])
+
+    def on_generate_shipment_plan(self):
+        try:
+            target_days = self._plan_target_days()
+        except ValueError as exc:
+            messagebox.showerror("Error", str(exc))
+            return
+
+        if self.plan_lines and not messagebox.askyesno(
+            "Replace List",
+            "Replace the items in the order editor with a new suggested list?\n\nAny changes you made to the list will be lost."
+        ):
+            return
+
+        self._plan_cancel_cell_edit()
+        self.plan_lines = {}
+        for item_id, stats in self._plan_item_stats().items():
+            if stats["avg"] <= 0:
+                continue
+            if max(stats["qty"], 0) / stats["avg"] >= target_days:
+                continue
+            suggested = self._plan_suggested_boxes(stats, target_days)
+            if suggested <= 0:
+                continue
+            self.plan_lines[item_id] = dict(stats, suggested=suggested, boxes=suggested)
+
+        self._plan_set_dirty(True)
+        self._plan_render()
+        if not self.plan_lines:
+            messagebox.showinfo(
+                "Nothing Needed",
+                f"Every item with recent sales already has at least {target_days} days on hand.\n\n"
+                "You can still add items to the list by hand."
+            )
+
+    def on_plan_add_or_update(self):
+        self._plan_commit_cell_edit()
+        try:
+            item_id = self._selected_item_id(self.plan_item.get().strip())
+            stats = self._plan_item_stats().get(item_id)
+            if stats is None:
+                raise ValueError("That item could not be found. Please pick it from the list.")
+            try:
+                target_days = self._plan_target_days()
+            except ValueError:
+                target_days = self.PLAN_DEFAULT_TARGET_DAYS
+            suggested = self._plan_suggested_boxes(stats, target_days)
+
+            if self.plan_boxes.get().strip():
+                boxes = parse_whole_number(self.plan_boxes.get(), "Boxes")
+            elif item_id in self.plan_lines:
+                boxes = self.plan_lines[item_id]["boxes"]
+            else:
+                boxes = suggested
+            if boxes < 1:
+                raise ValueError(
+                    "Please enter at least 1 box. "
+                    "(This item doesn't need restocking yet, so there is no suggested amount.)"
+                    if not self.plan_boxes.get().strip() else
+                    "Boxes must be at least 1. To take an item off the list, use Remove Selected."
+                )
+        except ValueError as exc:
+            messagebox.showerror("Error", str(exc))
+            return
+
+        if item_id in self.plan_lines:
+            self.plan_lines[item_id].update(stats, boxes=boxes)
+        else:
+            self.plan_lines[item_id] = dict(stats, suggested=suggested, boxes=boxes)
+
+        self._plan_set_dirty(True)
+        self._plan_render(select=item_id)
+        self.plan_item.set("")
+        self.plan_boxes.set("")
+
+    def on_plan_remove_selected(self):
+        self._plan_cancel_cell_edit()
+        selected = self.plan_tree.selection()
+        if not selected:
+            messagebox.showerror("Error", "Select one or more items in the list to remove.")
+            return
+        for iid in selected:
+            self.plan_lines.pop(int(iid), None)
+        self._plan_set_dirty(True)
+        self._plan_render()
+
+    def on_plan_clear(self):
+        self._plan_cancel_cell_edit()
+        if not self.plan_lines:
+            return
+        if messagebox.askyesno("Clear List", "Remove every item from the order editor?"):
+            self.plan_lines = {}
+            self._plan_set_dirty(True)
+            self._plan_render()
+
+    def _plan_on_select(self, event=None):
+        selected = self.plan_tree.selection()
+        if len(selected) == 1:
+            line = self.plan_lines.get(int(selected[0]))
+            if line:
+                self.plan_item.set(line["name"])
+                self.plan_boxes.set(str(line["boxes"]))
+
+    def _plan_render(self, select=None):
+        tree = self.plan_tree
+        for row in tree.get_children():
+            tree.delete(row)
+
+        total_boxes = total_units = 0
+        ordered = sorted(
+            self.plan_lines.items(),
+            key=lambda pair: (
+                (max(pair[1]["qty"], 0) / pair[1]["avg"]) if pair[1]["avg"] > 0 else float("inf"),
+                pair[1]["name"].lower(),
+            ),
+        )
+        for item_id, line in ordered:
+            qty, avg, upb, boxes = max(line["qty"], 0), line["avg"], line["upb"], line["boxes"]
+            units = boxes * upb
+            total_boxes += boxes
+            total_units += units
+            tag = ""
+            if avg > 0:
+                doh = qty / avg
+                doh_text = f"{doh:.1f}"
+                doh_after = f"{(qty + units) / avg:.1f}"
+                if doh < 14: tag = "critical"
+                elif doh < 30: tag = "low"
+                elif doh <= 60: tag = "watch"
+            else:
+                doh_text = "0.0" if qty <= 0 else "—"
+                doh_after = "—"
+                if qty <= 0: tag = "critical"
+            tree.insert(
+                "", "end", iid=str(item_id),
+                values=(line["name"], line["sku"], line["weight"], upb, qty, f"{avg:.2f}",
+                        doh_text, line["suggested"] or "—", boxes, units, doh_after),
+                tags=(tag,) if tag else (),
+            )
+
+        count = len(self.plan_lines)
+        if count:
+            self.plan_summary.config(
+                text=f"{count} item{'s' if count != 1 else ''}  ·  {total_boxes:,} boxes  ·  {total_units:,} units"
+            )
+        else:
+            self.plan_summary.config(text="List is empty. Click Generate Suggested List or add items by hand.")
+
+        if select is not None and tree.exists(str(select)):
+            tree.selection_set(str(select))
+            tree.see(str(select))
+
+    def _plan_refresh_stats(self):
+        """Keep stock and usage on the list current after shipments, invoices or item edits."""
+        if not getattr(self, "plan_lines", None):
+            return
+        stats = self._plan_item_stats()
+        for item_id in list(self.plan_lines):
+            if item_id in stats:
+                self.plan_lines[item_id].update(stats[item_id])
+            else:
+                del self.plan_lines[item_id]  # the item was deleted
+                self._plan_set_dirty(True)
+        self._plan_render()
+
+    # --- in-place editing of the Order Boxes cell ---
+    def _plan_begin_cell_edit(self, event):
+        tree = self.plan_tree
+        if tree.identify_region(event.x, event.y) != "cell":
+            return
+        iid = tree.identify_row(event.y)
+        if not iid:
+            return
+        self._plan_cancel_cell_edit()
+        tree.see(iid)
+        bbox = tree.bbox(iid, "boxes")
+        if not bbox:
+            return
+        x, y, width, height = bbox
+        editor = ttk.Entry(tree, justify="center")
+        editor.insert(0, str(self.plan_lines[int(iid)]["boxes"]))
+        editor.select_range(0, "end")
+        editor.place(x=x, y=y, width=width, height=height)
+        editor.focus_set()
+        editor._plan_iid = iid
+        editor.bind("<Return>", lambda e: self._plan_commit_cell_edit())
+        editor.bind("<KP_Enter>", lambda e: self._plan_commit_cell_edit())
+        editor.bind("<Escape>", lambda e: self._plan_cancel_cell_edit())
+        editor.bind("<FocusOut>", lambda e: self._plan_commit_cell_edit())
+        self._plan_cell_editor = editor
+        return "break"
+
+    def _plan_cancel_cell_edit(self):
+        editor = self._plan_cell_editor
+        self._plan_cell_editor = None
+        if editor is not None and editor.winfo_exists():
+            editor.destroy()
+
+    def _plan_commit_cell_edit(self):
+        editor = self._plan_cell_editor
+        if editor is None or not editor.winfo_exists():
+            self._plan_cell_editor = None
+            return
+        self._plan_cell_editor = None  # prevent FocusOut from committing twice
+        item_id = int(editor._plan_iid)
+        text = editor.get()
+        editor.destroy()
+        if item_id not in self.plan_lines:
+            return
+        try:
+            boxes = parse_whole_number(text, "Order Boxes")
+            if boxes < 1:
+                raise ValueError("Boxes must be at least 1. To take an item off the list, use Remove Selected.")
+        except ValueError as exc:
+            messagebox.showerror("Error", str(exc))
+            return
+        if boxes != self.plan_lines[item_id]["boxes"]:
+            self.plan_lines[item_id]["boxes"] = boxes
+            self._plan_set_dirty(True)
+        self._plan_render(select=item_id)
+
+    # --- Excel export (supplier copy: no prices, stock or sales figures) ---
+    def on_plan_export_excel(self):
+        self._plan_commit_cell_edit()
+        if not self.plan_lines:
+            messagebox.showinfo("Nothing to Export", "The order is empty. Generate or add items first.")
+            return
+        rows = []
+        for iid in self.plan_tree.get_children():  # same order as on screen
+            line = self.plan_lines[int(iid)]
+            rows.append((line["name"], line["sku"], line["weight"], line["upb"], line["boxes"]))
+        self._write_order_excel(self.plan_order_number.get().strip(),
+                                datetime.now().strftime("%Y-%m-%d"), self.plan_note.get().strip(), rows)
+
+    def _write_order_excel(self, order_number, order_date, note, rows):
+        """rows: (item name, sku, weight, units per box, boxes)."""
+        try:
+            from openpyxl import Workbook
+            from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+        except ImportError:
+            messagebox.showerror(
+                "Excel Export Unavailable",
+                "Excel export needs the 'openpyxl' package.\n\nInstall it with:\n    pip install openpyxl"
+            )
+            return
+
+        path = filedialog.asksaveasfilename(
+            title="Export Shipment Order to Excel",
+            defaultextension=".xlsx",
+            initialfile=f"{safe_filename(order_number or 'shipment_order')}.xlsx",
+            filetypes=[("Excel workbook", "*.xlsx")],
+        )
+        if not path:
+            return
+
+        wb = Workbook()
+        ws = wb.active
+        ws.title = "Order"
+
+        ws.cell(row=1, column=1, value="Purchase Order").font = Font(size=16, bold=True)
+        info = [("Order #:", order_number or "—"), ("Date:", order_date)]
+        if note:
+            info.append(("Note:", note))
+        for offset, (label, value) in enumerate(info):
+            ws.cell(row=2 + offset, column=1, value=label).font = Font(bold=True)
+            ws.cell(row=2 + offset, column=2, value=value)
+
+        headers = ["#", "Item Name", "SKU", "Size / Weight", "Units per Box", "Boxes", "Total Units"]
+        last_col = len(headers)
+        header_row = 2 + len(info) + 1
+        header_fill = PatternFill("solid", fgColor="1F4E78")
+        thin = Side(style="thin", color="BFBFBF")
+        border = Border(left=thin, right=thin, top=thin, bottom=thin)
+        for col, text in enumerate(headers, start=1):
+            cell = ws.cell(row=header_row, column=col, value=text)
+            cell.font = Font(bold=True, color="FFFFFF")
+            cell.fill = header_fill
+            cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+            cell.border = border
+
+        row = header_row
+        for number, (name, sku, weight, upb, boxes) in enumerate(rows, start=1):
+            upb = max(int(upb or 1), 1)
+            row += 1
+            values = [number, name, sku or None, weight or None, upb, boxes, boxes * upb]
+            for col, value in enumerate(values, start=1):
+                cell = ws.cell(row=row, column=col, value=value)
+                cell.border = border
+                if col != 2:
+                    cell.alignment = Alignment(horizontal="center")
+            ws.cell(row=row, column=6).font = Font(bold=True)
+
+        first_data, last_data = header_row + 1, row
+        total_row = row + 1
+        ws.cell(row=total_row, column=2, value="TOTAL").font = Font(bold=True)
+        for col in (6, 7):
+            letter = ws.cell(row=total_row, column=col).column_letter
+            cell = ws.cell(row=total_row, column=col, value=f"=SUM({letter}{first_data}:{letter}{last_data})")
+            cell.font = Font(bold=True)
+            cell.alignment = Alignment(horizontal="center")
+        for col in range(1, last_col + 1):
+            cell = ws.cell(row=total_row, column=col)
+            cell.fill = PatternFill("solid", fgColor="DDEBF7")
+            cell.border = border
+
+        widths = [6, 40, 16, 16, 14, 12, 14]
+        for col, width in enumerate(widths, start=1):
+            ws.column_dimensions[ws.cell(row=header_row, column=col).column_letter].width = width
+        ws.row_dimensions[header_row].height = 30
+        ws.freeze_panes = ws.cell(row=header_row + 1, column=1)
+        ws.print_title_rows = f"{header_row}:{header_row}"
+        ws.page_setup.fitToWidth = 1
+        ws.page_setup.fitToHeight = 0
+        ws.sheet_properties.pageSetUpPr.fitToPage = True
+
+        try:
+            wb.save(path)
+        except PermissionError:
+            messagebox.showerror(
+                "Export Error",
+                "Could not save the file because it is open in another program (such as Excel).\n\n"
+                "Close it and try again, or choose a different file name."
+            )
+            return
+        except OSError as exc:
+            messagebox.showerror("Export Error", f"Could not save the Excel file.\n\n{exc}")
+            return
+
+        if messagebox.askyesno("Export Complete", f"The shipment order was saved to:\n{path}\n\nOpen it now?"):
+            try:
+                if hasattr(os, "startfile"):
+                    os.startfile(path)
+                else:
+                    webbrowser.open(f"file://{os.path.abspath(path)}")
+            except OSError as exc:
+                messagebox.showerror("Error", f"Could not open the file.\n\n{exc}")
 
     def _build_shipment_tab(self):
         box = ttk.LabelFrame(self.tab_shipment, text="Add Shipment (Increase Stock)", padding=12)
@@ -2996,6 +3993,12 @@ class App(tk.Tk):
         r3 = ttk.Frame(box); r3.pack(fill="x", pady=6)
         ttk.Label(r3, text="Note (optional):", width=18).pack(side="left")
         ttk.Entry(r3, textvariable=self.ship_note, width=60).pack(side="left", padx=8)
+
+        # Set when the lines were loaded from a pending order in the Shipment Planner.
+        self.ship_order_id = None
+        self.ship_order_banner = ttk.Label(box, text="", foreground="#1F4E78",
+                                           font=("Segoe UI", 11, "bold"), wraplength=1100, justify="left")
+        self.ship_order_banner.pack(anchor="w", pady=(6, 0))
 
         lines_box = ttk.LabelFrame(self.tab_shipment, text="Shipment Lines To Save", padding=12)
         lines_box.pack(fill="both", expand=True, pady=(0, 10))
@@ -3041,26 +4044,44 @@ class App(tk.Tk):
             if not self.shipment_lines:
                 raise ValueError("Add at least one item to the shipment list.")
 
+            order_id = self.ship_order_id
             self.db.record_full_shipment(
                 ref,
                 list(self.shipment_lines),
                 self.ship_note.get(),
+                order_id=order_id,
             )
 
             self.shipment_lines.clear()
             self.ship_ref.set("")
             self.ship_qty.set("")
             self.ship_note.set("")
+            self.ship_order_id = None
+            self._ship_update_order_banner()
             self.refresh_shipment_lines()
+            if order_id is not None and self.plan_order_id == order_id:
+                self._plan_reset_editor()  # the order is closed now
 
-            messagebox.showinfo(
-                "Saved",
-                "Shipment recorded with full line details and stock increased."
-            )
+            message = "Shipment recorded with full line details and stock increased."
+            if order_id is not None:
+                message += f"\n\nShipment order {ref} is now marked as Received."
+            messagebox.showinfo("Saved", message)
             self.refresh_all()
 
         except Exception as e:
             messagebox.showerror("Error", str(e))
+
+    def _ship_update_order_banner(self):
+        if self.ship_order_id is None:
+            self.ship_order_banner.config(text="")
+            return
+        order = self.db.get_shipment_order(self.ship_order_id)
+        number = order[1] if order else "?"
+        self.ship_order_banner.config(
+            text=(f"Receiving shipment order {number}. Check these lines against what physically arrived: "
+                  "remove anything that did not come, add anything extra, then click Save Full Shipment. "
+                  "The order will be marked Received. (Clear Lines cancels receiving.)")
+        )
 
 
     def on_remove_shipment_line(self):
@@ -3075,6 +4096,11 @@ class App(tk.Tk):
 
     def on_clear_shipment_lines(self):
         self.shipment_lines.clear()
+        if self.ship_order_id is not None:
+            self.ship_order_id = None  # the order stays pending
+            self.ship_ref.set("")
+            self.ship_note.set("")
+            self._ship_update_order_banner()
         self.refresh_shipment_lines()
 
     def refresh_shipment_lines(self):
@@ -5668,6 +6694,8 @@ class App(tk.Tk):
     # ---------- Shared ----------
     def refresh_all(self):
         self.refresh_inventory()
+        self._plan_refresh_stats()
+        self.refresh_shipment_orders()
         self.refresh_history()
         self.refresh_transactions()
         self.refresh_statements()
@@ -5863,6 +6891,7 @@ class App(tk.Tk):
         items = self.db.list_items("")
         names = [row[1] for row in items]
         self.ship_item_cb["values"] = names
+        self.plan_item_cb["values"] = names
         self.inv_item_cb["values"] = names
 
         # Keep selection if still valid

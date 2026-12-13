@@ -21,6 +21,14 @@ Stalk is a desktop inventory management application built with **Python**, **Tki
 * Automatic inventory updates.
 * Shipment history tracking.
 
+### Shipment Planner
+
+* Generates a suggested order list from **Days on Hand**: every item below the target (default 60 days, matching a 2–3 month lead time) is listed with the full boxes needed to reach it.
+* Add or remove items and change box counts (double-click a row to edit). Orders are always in full boxes.
+* Save the list as a **Pending** shipment order. Pending orders can be reopened and edited (items not delivered, extras added) and do not change stock.
+* When the shipment arrives, **Received → Send to Add Shipment** loads the order into Add Shipment for a final check; saving it there adds the stock and marks the order **Received**. Orders can also be cancelled.
+* Export an order to Excel (`.xlsx`) for the supplier: item name, SKU, size/weight, units per box, boxes and total units only. No prices, stock levels or sales figures.
+
 ### Invoice Management
 
 * Create professional printable invoices.
@@ -81,6 +89,7 @@ Stalk is a desktop inventory management application built with **Python**, **Tki
 * Tkinter
 * SQLite
 * PyInstaller
+* openpyxl (Excel export)
 * Git & GitHub
 
 ---
@@ -117,7 +126,7 @@ When running from the `.py` source file instead of the built program, the update
 Install dependencies and build using PyInstaller:
 
 ```
-pip install pyinstaller
+pip install pyinstaller openpyxl
 ```
 
 ```
