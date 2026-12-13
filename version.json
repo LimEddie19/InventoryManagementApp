@@ -1,11 +1,12 @@
 {
-  "version": "1.5.0",
-  "notes": 
+  "version": "1.6.0",
+  "notes":
     [
-        "Created a working update button that downloads the application from the release page",
-        "GitHub will auto run pyinstaller and attatch the new application throught he release page",
-        "Made error messages User friendly",
-        "Removed old unused/redundant code"
+        "New Shipment Planner tab: suggests what to order based on Days on Hand (default 60-day target), in full boxes",
+        "Edit the suggested list: add or remove items and change box counts",
+        "Save orders as Pending and edit them later if items cannot be delivered or extras are added",
+        "When a shipment arrives, send the pending order to Add Shipment to check and receive it",
+        "Export orders to Excel for the supplier (no prices or stock figures)"
      ],
   "release_url": "https://github.com/LimEddie19/InventoryManagementApp/releases/latest"
 }
